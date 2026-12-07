@@ -1,0 +1,45 @@
+--- a/app/sync/queue.py
++++ b/app/sync/queue.py
+@@ -109,7 +109,9 @@
+         finally:
+             # Also when the sync is cancelled (a timeout on a hung link): what the back office has not
+             # confirmed stays pending, so the next sync sends it instead of losing it.
+-            self._queued = merge_actions(self._queued, self._in_flight)
++            # What the back office did not take goes back to the front of the queue: it is older than anything
++            # queued while the flush was running, so it has to be sent first.
++            self._queued = merge_actions(self._in_flight, self._queued)
+             self._in_flight = []
+         await self._save()
+         return FlushReport(sent=sent, stopped_at=stopped_at)
+--- a/tests/test_sync.py
++++ b/tests/test_sync.py
+@@ -1,4 +1,4 @@
+-from tests.support import make_app, run
++from tests.support import begin, make_app, run
+ 
+ 
+ def test_sends_a_new_order_to_the_back_office():
+@@ -61,3 +61,23 @@
+     assert report.stopped_at is not None
+     assert app.server.snapshot() == []
+     assert [order.summary for order in app.store.state.orders] == ["Table 7: 2 soups"]
++
++
++def test_keeps_an_order_voided_when_the_edit_before_it_had_to_be_sent_again():
++    async def scenario():
++        app = make_app()
++        order = await app.store.create({"summary": "Table 7: 2 soups", "fired": False})
++        await app.store.sync(app.transport)
++
++        await app.store.edit(order.id, {"summary": "Table 7: 3 soups"})
++        app.server.fail_next(lambda queued: queued.kind == "update")
++        first_sync = await begin(app.store.sync(app.transport))
++        await app.store.void(order.id)
++        await first_sync
++        await app.store.sync(app.transport)
++        return app
++
++    app = run(scenario())
++
++    assert app.server.snapshot() == []
++    assert app.store.state.orders == ()
